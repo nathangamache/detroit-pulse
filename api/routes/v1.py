@@ -122,6 +122,10 @@ def transcript_out(r: dict, chans: dict[str, Channel]) -> dict:
            "feed_id": cid, "text_untrusted": r.get("raw_transcript") or ""}
     if cid in chans:
         out["channel"] = chans[cid].label
+    lp = r.get("asr_avg_logprob")
+    if lp is not None and out["text_untrusted"]:
+        # Whisper's own confidence: below the threshold its text is likely mis-heard or made up
+        out["low_confidence"] = float(lp) < get_settings().whisper_low_confidence_logprob
     if r.get("incident_id"):
         out["incident_id"] = str(r["incident_id"])
     return out
@@ -181,7 +185,7 @@ def incident_detail(incident_id: str):
                       {"id": incident_id}).mappings().first()
         if r is None:
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "no such incident"})
-        tx = c.execute(text("""SELECT chunk_id, channel_id, feed_id, captured_at, "timestamp", raw_transcript, incident_id
+        tx = c.execute(text("""SELECT chunk_id, channel_id, feed_id, captured_at, "timestamp", raw_transcript, asr_avg_logprob, incident_id
                                  FROM transcript_chunks WHERE incident_id = :id
                                  ORDER BY coalesce(captured_at, "timestamp") ASC LIMIT 100"""),
                        {"id": incident_id}).mappings().all()
@@ -209,7 +213,7 @@ def search_transcripts(q: str = Query(...), since_minutes: int = Query(60), chan
     chan_sql = "AND (channel_id = :ch OR feed_id = :ch)" if channel else ""
     with get_engine().connect() as c:
         rows = c.execute(text(f"""
-            SELECT chunk_id, channel_id, feed_id, captured_at, "timestamp", raw_transcript, incident_id
+            SELECT chunk_id, channel_id, feed_id, captured_at, "timestamp", raw_transcript, asr_avg_logprob, incident_id
               FROM transcript_chunks
              WHERE coalesce(captured_at, "timestamp") >= :since {chan_sql}
                AND raw_transcript IS NOT NULL
@@ -232,6 +236,14 @@ def _sub_names(subs: list) -> list[str]:
 
 def _contract_kind(ch: Channel) -> str:
     return {"rail_dispatcher": "dispatcher", "rail_detector": "detector", "eot": "eot"}.get(ch.kind, "road")
+
+
+def _contract_use(ch: Channel) -> str:
+    """What the channel is known to carry. `kind` is the contract's coarse class (a yard or
+    unconfirmed voice channel counts as "road" there); `use` says what is actually known, so a
+    railroad voice frequency whose use the on-air survey hasn't confirmed reads "unconfirmed"."""
+    return {"rail_road": "road", "rail_dispatcher": "dispatcher", "rail_yard": "yard",
+            "rail_detector": "detector", "eot": "eot"}.get(ch.kind, "unconfirmed")
 
 
 def _channels_n(n: int) -> str:
@@ -422,7 +434,7 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
              WHERE channel = ANY(CAST(:ids AS text[])) AND ts >= now() - interval '7 days' GROUP BY 1"""),
                                   {"ids": [x.id for x in eot_cands]}).all()) if eot_cands else {}
         tx = c.execute(text("""
-            SELECT chunk_id, channel_id, feed_id, captured_at, "timestamp", raw_transcript, incident_id,
+            SELECT chunk_id, channel_id, feed_id, captured_at, "timestamp", raw_transcript, asr_avg_logprob, incident_id,
                    rail->>'reason_label' AS reason, priority, extract_source
               FROM transcript_chunks
              WHERE channel_id = ANY(CAST(:ids AS text[])) AND coalesce(captured_at, "timestamp") >= :since
@@ -520,7 +532,7 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
     rstate.update({ch.id: rv.status(ch, eot_seen.get(ch.id)) for ch in eot_cands})
     coverage_channels = [{"channel": c.label, "frequency_mhz": c.freq_mhz, "railroad": c.railroad,
                           "subdivision": c.subdivision, "kind": _contract_kind(c),
-                          "receiver_state": rstate[c.id]["state"]}
+                          "use": _contract_use(c), "receiver_state": rstate[c.id]["state"]}
                          for c in list(voice.values()) + eot_chans]
     coverage_channels = [{k: v for k, v in x.items() if v is not None} for x in coverage_channels]
     real_voice = [c for c in voice.values() if c.enabled and not c.is_example]

@@ -105,3 +105,51 @@ def test_real_faster_whisper_cpu_int8(monkeypatch):
     model = load_model(s)
     res = transcribe_file(model, str(JFK), build_prompt(None), s)
     assert "country" in res.text.lower() and res.duration_s and res.duration_s > 10
+
+
+def test_mean_logprob_weights_by_segment_length_and_skips_missing():
+    from transcribe.worker import mean_logprob
+    segs = [SimpleNamespace(text="a", avg_logprob=-0.2, start=0.0, end=3.0),
+            SimpleNamespace(text="b", avg_logprob=-2.0, start=3.0, end=4.0)]
+    assert mean_logprob(segs) == pytest.approx((-0.2 * 3 + -2.0 * 1) / 4)
+    assert mean_logprob([SimpleNamespace(text="a", avg_logprob=-0.5),
+                         SimpleNamespace(text="b", avg_logprob=-1.5)]) == pytest.approx(-1.0)   # no times: equal
+    assert mean_logprob([SimpleNamespace(text="a")]) is None
+    assert mean_logprob([]) is None
+
+
+class ScoredModel(FakeModel):
+    """A fake model whose single segment carries Whisper's confidence score."""
+
+    def __init__(self, text_out, avg_logprob):
+        super().__init__(text_out)
+        self.lp = avg_logprob
+
+    def transcribe(self, path, **kw):
+        self.prompts.append(kw.get("initial_prompt"))
+        segs = [SimpleNamespace(text=self.text_out, avg_logprob=self.lp, start=0.0, end=1.0)] if self.text_out else []
+        return iter(segs), SimpleNamespace(duration=1.0, language_probability=0.99)
+
+
+def test_low_confidence_transcript_is_stored_scored_and_never_used_as_context(db, tmp_path):
+    from core.workqueue import claim, enqueue_transmission
+    from datetime import datetime, timezone
+    from core.settings import get_settings
+    now = datetime.now(timezone.utc)
+    paths = [_wav(tmp_path / f"{n}_20261201_10150{i}.wav") for i, n in enumerate("abc")]
+    for p in paths:
+        enqueue_transmission(source="sdr_files", source_key=str(p), channel_id="c9", captured_at=now, audio_path=str(p))
+    tails, s = ContextTails(300), get_settings()
+    rows = sorted(claim("queued", "transcribing", limit=3), key=lambda r: r["audio_path"])
+    process_one(ScoredModel("Thanks for watching", -1.6), rows[0], tails, s)    # made-up text on noise
+    m_b = ScoredModel("Stand by right here", -0.35)
+    process_one(m_b, rows[1], tails, s)
+    m_c = ScoredModel("Copy that", -0.2)
+    process_one(m_c, rows[2], tails, s)
+    assert "Thanks for watching" not in (m_b.prompts[0] or "")                 # low confidence: not context
+    assert "Stand by right here" in m_c.prompts[0]                              # confident: context as before
+    with db.connect() as c:
+        got = c.execute(text("SELECT raw_transcript, asr_avg_logprob FROM transcript_chunks "
+                             "WHERE channel_id = 'c9' ORDER BY source_key")).all()
+    assert got[0][0] == "Thanks for watching" and got[0][1] == pytest.approx(-1.6)   # kept, with its score
+    assert got[1][1] == pytest.approx(-0.35) and got[2][1] == pytest.approx(-0.2)

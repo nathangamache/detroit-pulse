@@ -328,6 +328,7 @@ CREATE TABLE public.transcript_chunks (
     whisper_model character varying(50),
     lora_version character varying(50),
     processing_ms integer,
+    asr_avg_logprob real,
     reviewed timestamp with time zone,
     review_label text,
     review_source text,

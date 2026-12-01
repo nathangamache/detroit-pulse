@@ -139,6 +139,7 @@ class TranscriptChunk(Base):
     whisper_model = Column(String(50))
     lora_version = Column(String(50))
     processing_ms = Column(Integer)
+    asr_avg_logprob = Column(Float)        # Whisper's duration-weighted mean avg_logprob
     reviewed = Column(DateTime(timezone=True))
     review_label = Column(Text)
     review_source = Column(Text)

@@ -37,6 +37,33 @@ class TranscriptResult:
     duration_s: float | None
     language_probability: float | None
     elapsed_s: float
+    # Whisper's confidence: the mean of the segments' avg_logprob, weighted by segment length
+    # (None when there is no text or the model gives no score)
+    avg_logprob: float | None = None
+
+
+def mean_logprob(segments) -> float | None:
+    """Duration-weighted mean of the segments' avg_logprob; equal weights when lengths are unknown."""
+    pairs = []
+    for seg in segments:
+        lp = getattr(seg, "avg_logprob", None)
+        if lp is None:
+            continue
+        start, end = getattr(seg, "start", None), getattr(seg, "end", None)
+        w = (end - start) if isinstance(start, (int, float)) and isinstance(end, (int, float)) else 0.0
+        pairs.append((float(lp), max(float(w), 0.0)))
+    if not pairs:
+        return None
+    total = sum(w for _, w in pairs)
+    if total <= 0:
+        return sum(lp for lp, _ in pairs) / len(pairs)
+    return sum(lp * w for lp, w in pairs) / total
+
+
+def is_low_confidence(res: "TranscriptResult", s: Settings | None = None) -> bool:
+    """A transcript Whisper itself was unsure of (made-up text on noise scores this low)."""
+    s = s or get_settings()
+    return bool(res.text) and res.avg_logprob is not None and res.avg_logprob < s.whisper_low_confidence_logprob
 
 
 def load_model(s: Settings | None = None):
@@ -70,12 +97,14 @@ def transcribe_file(model, path: str, prompt: str, s: Settings | None = None) ->
         vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 200},
         no_speech_threshold=0.6,
     )
+    segments = list(segments)
     text_out = " ".join(seg.text.strip() for seg in segments).strip()
     return TranscriptResult(
         text=text_out,
         duration_s=getattr(info, "duration", None),
         language_probability=getattr(info, "language_probability", None),
         elapsed_s=time.perf_counter() - t0,
+        avg_logprob=mean_logprob(segments) if text_out else None,
     )
 
 
@@ -108,6 +137,7 @@ def _store_result(chunk_id: str, res: TranscriptResult, model_name: str) -> None
                    whisper_model = :m,
                    duration_s = coalesce(duration_s, :dur),
                    processing_ms = :ms,
+                   asr_avg_logprob = :lp,
                    error = NULL,
                    -- empty transcripts are persisted as finished non-incidents, never dropped
                    prefilter = CASE WHEN :empty THEN 'empty' ELSE prefilter END,
@@ -117,6 +147,7 @@ def _store_result(chunk_id: str, res: TranscriptResult, model_name: str) -> None
              WHERE chunk_id = :cid"""), {
             "tx": res.text, "st": ST_DONE if empty else ST_TRANSCRIBED, "m": model_name,
             "dur": res.duration_s, "ms": int(res.elapsed_s * 1000), "empty": empty, "cid": chunk_id,
+            "lp": res.avg_logprob,
         })
 
 
@@ -137,7 +168,9 @@ def process_one(model, row: dict, tails: ContextTails, s: Settings) -> Transcrip
         release(chunk_id, ST_QUEUED, error=f"whisper: {e}")
         return None
     _store_result(chunk_id, res, s.whisper_model)
-    tails.put(channel_id, res.text)
+    low = is_low_confidence(res, s)
+    if not low:  # a likely made-up transcript must not steer the next one on this channel
+        tails.put(channel_id, res.text)
     if s.sdr_delete_after_transcribe and row.get("source") == "sdr_files":
         try:
             os.remove(path)
@@ -148,7 +181,9 @@ def process_one(model, row: dict, tails: ContextTails, s: Settings) -> Transcrip
     if res.text:
         bus.ring("extract")
     log.info("transcribed", chunk_id=chunk_id[:8], channel=channel_id, chars=len(res.text),
-             elapsed_s=round(res.elapsed_s, 2), audio_s=res.duration_s)
+             elapsed_s=round(res.elapsed_s, 2), audio_s=res.duration_s,
+             avg_logprob=None if res.avg_logprob is None else round(res.avg_logprob, 3),
+             low_confidence=low)
     return res
 
 

@@ -98,6 +98,10 @@ class Settings(BaseSettings):
     whisper_download_root: Path | None = None   # HF cache dir; default ~/.cache/huggingface
     whisper_vad_filter: bool = True
     whisper_context_window_s: int = 300         # previous-transmission context per channel
+    # A transcript whose duration-weighted mean avg_logprob is below this is low_confidence:
+    # kept and shown, flagged in /v1, never used as the next prompt's context. -1.0 caught both
+    # made-up outputs and no good ones in the 2026-11-29 benchmark on 24 real rail clips.
+    whisper_low_confidence_logprob: float = -1.0
 
     # ── Extraction (Claude Haiku 5.5) ────────────────────────────────────
     anthropic_api_key: SecretStr | None = None

@@ -116,6 +116,29 @@ def test_search_transcripts(seeded):
     _err(seeded.get("/v1/transcripts/search", params={"q": ""}), 400, "bad_request")
 
 
+def test_transcripts_carry_whisper_confidence_and_channels_their_known_use(seeded, db):
+    before = seeded.get("/v1/rail/activity", params={"lat": 42.26, "lon": -83.71}).json()
+    assert all("low_confidence" not in t for t in before["transcripts"])        # no score yet: no flag
+    ids = [t["chunk_id"] for t in before["transcripts"]]
+    with db.begin() as c:
+        c.execute(text("UPDATE transcript_chunks SET asr_avg_logprob = -1.6 WHERE chunk_id = :i"), {"i": ids[0]})
+        c.execute(text("UPDATE transcript_chunks SET asr_avg_logprob = -0.3 WHERE chunk_id = :i"), {"i": ids[1]})
+    r = seeded.get("/v1/rail/activity", params={"lat": 42.26, "lon": -83.71}).json()
+    flags = {t["chunk_id"]: t.get("low_confidence") for t in r["transcripts"]}
+    assert flags[ids[0]] is True and flags[ids[1]] is False
+    assert all("low_confidence" not in t for t in r["transcripts"] if t["chunk_id"] not in ids[:2])
+    assert {(c["kind"], c["use"]) for c in r["coverage"]["channels"]} == {("road", "road"), ("eot", "eot")}
+
+
+def test_contract_use_says_unconfirmed_until_a_channel_is_labelled():
+    from api.routes.v1 import _contract_kind, _contract_use
+    from core.config_files import Channel
+    voice = Channel(id="v", label="v", kind="rail_voice")
+    yard = Channel(id="y", label="y", kind="rail_yard")
+    assert (_contract_kind(voice), _contract_use(voice)) == ("road", "unconfirmed")
+    assert (_contract_kind(yard), _contract_use(yard)) == ("road", "yard")
+
+
 def test_rail_activity(seeded):
     r = seeded.get("/v1/rail/activity", params={"lat": 42.26, "lon": -83.71}).json()
     assert r["subdivision"] == "Test Sub" and r["railroad"] == "CSX" and r["coverage"]["covered"] is True
