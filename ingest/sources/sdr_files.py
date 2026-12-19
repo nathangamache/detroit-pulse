@@ -207,6 +207,10 @@ class SdrFileSource(Source):
         self.recording_now = recording
         return n
 
+    def spools(self) -> list:
+        from core.workqueue import chunk_spool
+        return [chunk_spool()]
+
     # ── heartbeat (core/liveness.py) ────────────────────────────────────────
     def blind_reason(self) -> str | None:
         return None if self.watch_dir.is_dir() else "no_watch_dir"

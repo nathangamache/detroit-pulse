@@ -126,29 +126,49 @@ class ContextTails:
             self._d[channel_id] = (time.time(), transcript)
 
 
+_UPDATE_RESULT = text("""
+    UPDATE transcript_chunks
+       SET raw_transcript = :tx,
+           status = :st,
+           transcribed_at = CAST(:at AS timestamptz),
+           whisper_model = :m,
+           duration_s = coalesce(duration_s, :dur),
+           processing_ms = :ms,
+           asr_avg_logprob = :lp,
+           error = NULL,
+           -- empty transcripts are persisted as finished non-incidents, never dropped
+           prefilter = CASE WHEN :empty THEN 'empty' ELSE prefilter END,
+           has_incident = CASE WHEN :empty THEN false ELSE has_incident END,
+           extract_source = CASE WHEN :empty THEN 'none' ELSE extract_source END,
+           extracted_at = CASE WHEN :empty THEN CAST(:at AS timestamptz) ELSE extracted_at END
+     WHERE chunk_id = CAST(:cid AS uuid)
+       -- a replayed result never overwrites a row that has moved on (transcribed again, extracted)
+       AND status IN ('transcribing', 'queued')""")
+
+
+def _apply_results(conn, items: list[dict]) -> int:
+    """Spool apply (core/spool.py): store Whisper results; idempotent (the same values again, and
+    only while the row still waits for its transcript)."""
+    n = 0
+    for it in items:
+        n += conn.execute(_UPDATE_RESULT, it).rowcount or 0
+    return n
+
+
+def result_spool():
+    from core.spool import get_spool
+    return get_spool("transcripts", _apply_results)
+
+
 def _store_result(chunk_id: str, res: TranscriptResult, model_name: str) -> None:
+    """Store one result. If the database can't take it now it waits in the "transcripts" spool,
+    so Whisper's work is never thrown away."""
     empty = not res.text
-    with get_engine().begin() as c:
-        c.execute(text("""
-            UPDATE transcript_chunks
-               SET raw_transcript = :tx,
-                   status = :st,
-                   transcribed_at = now(),
-                   whisper_model = :m,
-                   duration_s = coalesce(duration_s, :dur),
-                   processing_ms = :ms,
-                   asr_avg_logprob = :lp,
-                   error = NULL,
-                   -- empty transcripts are persisted as finished non-incidents, never dropped
-                   prefilter = CASE WHEN :empty THEN 'empty' ELSE prefilter END,
-                   has_incident = CASE WHEN :empty THEN false ELSE has_incident END,
-                   extract_source = CASE WHEN :empty THEN 'none' ELSE extract_source END,
-                   extracted_at = CASE WHEN :empty THEN now() ELSE extracted_at END
-             WHERE chunk_id = :cid"""), {
-            "tx": res.text, "st": ST_DONE if empty else ST_TRANSCRIBED, "m": model_name,
-            "dur": res.duration_s, "ms": int(res.elapsed_s * 1000), "empty": empty, "cid": chunk_id,
-            "lp": res.avg_logprob,
-        })
+    result_spool().submit([{
+        "tx": res.text, "st": ST_DONE if empty else ST_TRANSCRIBED, "m": model_name,
+        "dur": res.duration_s, "ms": int(res.elapsed_s * 1000), "empty": empty, "cid": chunk_id,
+        "lp": res.avg_logprob, "at": datetime.now(timezone.utc).isoformat(),
+    }])
 
 
 def process_one(model, row: dict, tails: ContextTails, s: Settings) -> TranscriptResult | None:
@@ -193,12 +213,21 @@ def run_transcribe_worker(stop: threading.Event | None = None, model=None) -> No
     tails = ContextTails(s.whisper_context_window_s)
     stop = stop or threading.Event()
     log.info("transcribe worker ready", model=s.whisper_model)
+    failures = 0
     while not stop.is_set():
-        rows = claim(ST_QUEUED, ST_TRANSCRIBING, limit=1)
+        try:
+            result_spool().replay()
+            rows = claim(ST_QUEUED, ST_TRANSCRIBING, limit=1)
+            if rows:
+                process_one(model, rows[0], tails, s)
+            failures = 0
+        except Exception:  # noqa: BLE001 - the database down or busy must never end the worker
+            failures += 1
+            log.warning("transcribe loop failed; retrying", failures=failures, exc_info=failures == 1)
+            stop.wait(min(30.0, 2.0 * failures))
+            continue
         if not rows:
             bus.wait_for_ring("transcribe", 2)
-            continue
-        process_one(model, rows[0], tails, s)
 
 
 def utcnow() -> datetime:

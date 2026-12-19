@@ -84,7 +84,7 @@ class Settings(BaseSettings):
     ingest_heartbeat_s: float = 15.0
     receiver_stats_interval_s: float = 15.0      # <name>.prom: rtl_airband's stats_update_interval
     receiver_heartbeat_interval_s: float = 60.0  # <name>.heartbeat: traintap touches it once a minute
-    liveness_keep_days: float = 3.0
+    # (the liveness history is kept as long as text: ARCHIVE_TEXT_RETENTION_DAYS, pruned nightly)
     broadcastify_legacy_enabled: bool = False   # see ingest/sources/broadcastify_legacy.py (ToS)
     broadcastify_tos_acknowledged: bool = False
 
@@ -142,6 +142,24 @@ class Settings(BaseSettings):
     geocode_cache_ttl_days: int = 30
     geocode_fail_cache_ttl_hours: int = 24
     google_geocoding_enabled: bool = False      # removed; kept only to fail loudly if set
+
+    # ── Archive: long-term history (docs/archive.md) ─────────────────────
+    # Naive start/end times in the API are local to this zone, and the nightly prune runs in it.
+    archive_timezone: str = "America/Detroit"
+    # Text and telemetry: transcripts (with recordings that have no text), EOT/HOT packets, detector
+    # readouts, incidents, the liveness and squelch history behind verdicts, pipeline events.
+    archive_text_retention_days: int = 365
+    archive_audio_retention_days: int = 14      # SDR recordings (files in SDR_WATCH_DIR)
+    archive_prune_at: str = "03:17"             # HH:MM, archive_timezone: the nightly prune (pulse-archive)
+    # Disk guard (pulse-archive): below this much free space on the audio volume's filesystem, warn
+    # and delete the oldest recordings (transcribed ones only) until it is back above it.
+    disk_guard_min_free_pct: float = 15.0
+    disk_guard_interval_s: float = 600.0
+    # Durable writes (core/spool.py): a write the database can't take right now waits in memory,
+    # then in <spool_dir>/<kind>.jsonl, and is replayed (idempotently) once the database answers.
+    spool_dir: Path = REPO_DIR / "data" / "spool"
+    spool_memory_max: int = 200                 # queued items kept in memory before they go to the file
+    spool_replay_interval_s: float = 2.0
 
     # ── Logging ──────────────────────────────────────────────────────────
     log_level: str = "INFO"

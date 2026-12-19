@@ -72,9 +72,6 @@ from core.settings import Settings, get_settings
 
 log = structlog.get_logger()
 
-_last_prune = 0.0
-
-
 def _utc(t: datetime) -> datetime:
     return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)
 
@@ -236,7 +233,6 @@ def record_ingest(source: str, *, blind: str | None = None, detail: dict | None 
                   at: datetime | None = None) -> None:
     """One ingest heartbeat for `source`, plus its receivers'. `at`: when the completed poll it
     reports on began (default now)."""
-    global _last_prune
     from core.db import get_engine
     s = get_settings()
     now = datetime.now(timezone.utc)
@@ -245,11 +241,8 @@ def record_ingest(source: str, *, blind: str | None = None, detail: dict | None 
              ingest_max_gap_s(s))
         for name in sorted(receivers):
             observe_receiver(c, name, s)
-        if time.monotonic() - _last_prune > 3600:
-            _last_prune = time.monotonic()
-            keep = now - timedelta(days=s.liveness_keep_days)
-            c.execute(text("DELETE FROM liveness WHERE last_seen < :t"), {"t": keep})
-            c.execute(text("DELETE FROM receiver_squelch WHERE at < :t"), {"t": keep})
+    # This history is kept as long as the transcripts and packets it vouches for: the nightly
+    # prune (archive/retention.py, ARCHIVE_TEXT_RETENTION_DAYS) deletes it, never this beat.
 
 
 # ── reading it back (the API) ───────────────────────────────────────────────

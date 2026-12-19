@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.routes.admin import router as admin_router
+from api.routes.history import router as history_router
 from api.routes.ui import router as ui_router
 from api.routes.v1 import router as v1_router
 from api.routes.ws import get_manager
@@ -103,6 +104,7 @@ def create_app() -> FastAPI:
         return _error(500, "internal", "internal error")
 
     app.include_router(v1_router)
+    app.include_router(history_router)
     app.include_router(ui_router)
     app.include_router(ws_router)
     app.include_router(admin_router)

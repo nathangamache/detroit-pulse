@@ -140,6 +140,7 @@ class TranscriptChunk(Base):
     lora_version = Column(String(50))
     processing_ms = Column(Integer)
     asr_avg_logprob = Column(Float)        # Whisper's duration-weighted mean avg_logprob
+    audio_deleted_at = Column(DateTime(timezone=True))   # recording deleted by the archive prune (docs/archive.md)
     reviewed = Column(DateTime(timezone=True))
     review_label = Column(Text)
     review_source = Column(Text)

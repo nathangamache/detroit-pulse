@@ -344,8 +344,9 @@ turns its files and packets into rows did too. The ingest stage records both, in
   is "listening only since" its new run began. What can't be seen is a receiver that stalls
   without restarting (alive, writing nothing) and carries on within its max gap: counted from
   its last write, up to about 45 s for rtl_airband and about 105 s for traintap (a stall that
-  starts right after a touch and ends just before the max gap). Runs and squelch samples older
-  than `LIVENESS_KEEP_DAYS` (3) are deleted.
+  starts right after a touch and ends just before the max gap). Runs and squelch samples are
+  kept as long as the transcripts and packets (`ARCHIVE_TEXT_RETENTION_DAYS`, 365) and pruned
+  by the nightly archive job (docs/archive.md), so past windows can still be judged.
 * A quiet window ends where the proof ends (`window_end`): at the ingest stage's newest beat
   and the covering receivers' newest heartbeats, whichever is earliest, never at the request
   time. An ingest stage that missed two beats (35 s) has no current heartbeat: `unknown`.

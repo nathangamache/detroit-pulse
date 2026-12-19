@@ -30,6 +30,13 @@ point be called quiet?
               earliest, never at the request time. Pulse has looked at nothing after that.
 
 Pulse never says `quiet` on less than that. The inputs are built by api/routes/v1.py.
+
+A past window (an `end` before now, docs/archive.md) is judged the same way from the archived
+history (api/history_proofs.py): a receiver run and an ingest run that each cover the whole
+window, with the start marker and channel list unchanged, and the squelch samples recorded in
+it. The answer then carries `historical: true`, and `receiver_state` describes the window (online:
+listened to in it; offline: reported before it but not in it; not_installed: never reported
+by then), not the receiver now.
 """
 from __future__ import annotations
 
@@ -64,6 +71,7 @@ class ChannelProof:
     via_uncovered: list[str] = field(default_factory=list)      # heard through these, which don't cover
     no_marker: bool = False                     # listening, by a receiver that writes no start marker
     recorder: str | None = None                 # why Pulse can't check that what it hears becomes recordings
+    gap: str | None = None                      # a past window: why its history doesn't cover the window
 
 
 @dataclass
@@ -73,6 +81,7 @@ class IngestProof:
     checked_at: datetime | None = None          # its newest beat: when it last looked at all its input
     blind: str | None = None                    # why the current run can't see its input
     last_beat: datetime | None = None           # with no current run: its newest beat in the window
+    gap: str | None = None                      # a past window: why its history doesn't cover the window
 
 
 def _n(n: int, one: str, many: str | None = None) -> str:
@@ -97,6 +106,8 @@ def _channel_gap(p: ChannelProof, window_start: datetime) -> str | None:
                 "can't be ruled out")
     if p.listening_since is not None and p.listening_since <= window_start:
         return p.recorder
+    if p.gap:
+        return p.gap
     if p.reported_freqs:
         reported = ", ".join(f"{f:g}" for f in p.reported_freqs)
         return f"the receiver reports this channel on {reported} MHz, not the configured {p.ch.freq_mhz:g} MHz"
@@ -119,6 +130,8 @@ def proven(p: ChannelProof, window_start: datetime) -> bool:
 
 
 def _ingest_gap(ingest: IngestProof, window_start: datetime) -> str | None:
+    if ingest.gap:
+        return ingest.gap
     if ingest.blind:
         return f"ingest ({ingest.source}) can't see its input ({ingest.blind})"
     if ingest.up_since is None:

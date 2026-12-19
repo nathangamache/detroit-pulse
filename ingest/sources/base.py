@@ -32,11 +32,40 @@ class Source(ABC):
         """Ingest whatever is ready now; return how many items were ingested."""
 
     def run(self, stop: threading.Event, interval_s: float = 1.0) -> None:
+        """Poll until `stop`. An error (the database down or busy, a bad file) never ends the
+        source: it is logged and the poll is tried again, waiting longer after each failure in a
+        row (at most 30 s). Writes the database can't take go to the source's spools
+        (core/spool.py) and are replayed before the next poll reads new input."""
+        failures = 0
         while not stop.is_set():
-            n = self.poll_once()
-            self.maybe_beat(force=self.urgent() != getattr(self, "_beat_urgent", None))
+            try:
+                self.replay_spools()
+                n = self.poll_once()
+                self.maybe_beat(force=self.urgent() != getattr(self, "_beat_urgent", None))
+                failures = 0
+            except Exception:  # noqa: BLE001
+                failures += 1
+                log.warning("ingest poll failed; retrying", source=self.name, failures=failures,
+                            exc_info=failures == 1)
+                stop.wait(min(30.0, interval_s * 2 ** min(failures, 5)))
+                continue
             if n == 0:
                 stop.wait(interval_s)
+
+    # ── durable writes (core/spool.py) ──────────────────────────────────────
+    def spools(self) -> list:
+        """The spools this source writes through."""
+        return []
+
+    def replay_spools(self) -> bool:
+        """Replay what is waiting in this source's spools; True when nothing is left."""
+        ok = True
+        for sp in self.spools():
+            ok = sp.replay() and ok
+        return ok
+
+    def spool_pending(self) -> int:
+        return sum(sp.pending() for sp in self.spools())
 
     def mark_checked(self) -> None:
         """Call at the start of poll_once: the beat after it says the input was looked at then."""
@@ -70,6 +99,10 @@ class Source(ABC):
         logged and never stops ingestion (it only means no quiet verdict until the next one
         lands); after one, `force` waits for the usual interval too."""
         from core.settings import get_settings
+        if self.spool_pending():
+            # Rows this source accepted are still waiting for the database: a beat now would say
+            # they are in it. No beat, so the liveness run ends and the outage is never quiet.
+            return False
         now = time.monotonic()
         last = getattr(self, "_last_beat", None)
         interval = get_settings().ingest_heartbeat_s

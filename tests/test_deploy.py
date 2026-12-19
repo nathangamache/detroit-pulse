@@ -263,3 +263,23 @@ def test_traintap_writes_a_start_marker_before_it_starts(tmp_path, monkeypatch):
     except SystemExit as e:
         assert e.code not in (0, None) and "start marker" in str(e.code)
     assert seen == []
+
+
+def test_archive_job_can_delete_recordings_and_reaches_only_postgres():
+    """pulse-archive (docs/archive.md) runs as rail-airband's uid (rtl_airband's day folders are
+    755), mounts the recordings at pulse-transcribe's path (audio_path matches), and is on the
+    internal network only. pulse-transcribe keeps its spool on a volume of its own."""
+    c = _compose()
+    svcs = c["services"]
+    a = svcs["pulse-archive"]
+    assert a["user"] == svcs["rail-airband"]["user"] == "10020:10030"
+    assert a["networks"] == ["pulse_internal"] and not a.get("ports")
+    assert "pulse_sdr:/data/sdr" in a["volumes"] and "pulse_sdr:/data/sdr" in svcs["pulse-transcribe"]["volumes"]
+    assert a["command"][-3:] == ["-m", "archive", "run"]
+    assert "pulse_spool:/data/spool" in " ".join(svcs["pulse-transcribe"]["volumes"])
+    assert c["volumes"]["pulse_spool"] == {"name": "pulse_spool"}
+    env = svcs["pulse-transcribe"]["environment"]
+    assert env["SPOOL_DIR"] == "/data/spool" and env["ARCHIVE_AUDIO_RETENTION_DAYS"].endswith(":-14}")
+    assert env["ARCHIVE_TEXT_RETENTION_DAYS"].endswith(":-365}") and env["DISK_GUARD_MIN_FREE_PCT"].endswith(":-15}")
+    docker = (REPO / "deploy" / "docker" / "Dockerfile").read_text()
+    assert "COPY archive ./archive" in docker and "/data/spool" in docker

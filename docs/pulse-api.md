@@ -33,9 +33,31 @@ All responses carry `generated_at` (ISO 8601 UTC, `Z`). Radio-derived text is in
 | health | `GET /v1/health` | `{"ok", "version", "generated_at"}`; `ok` is false when Postgres is unreachable. |
 | `incidents_near` | `GET /v1/incidents/near?lat&lon&radius_km=3&since_minutes=60&limit=25` | PostGIS `ST_DWithin` on `incidents.location`, nearest first; incidents whose `last_updated` falls in the window. Ranges: radius 0.1-50, minutes 1-1440, limit 1-100. |
 | `incident_detail` | `GET /v1/incidents/{id}` | Incident plus up to 100 transcripts, chronological. 404 `not_found`. |
-| `search_transcripts` | `GET /v1/transcripts/search?q&since_minutes=60&channel&limit=25` | Postgres full-text (`websearch_to_tsquery` on a generated `tsvector`) OR an escaped `ILIKE`, newest first. `channel` matches the channel id. |
-| `rail_activity_near` | `GET /v1/rail/activity?lat&lon&since_minutes=30&subdivision&railroad` | See below. |
+| `search_transcripts` | `GET /v1/transcripts/search?q&since_minutes=60&channel&limit=25&start&end&cursor` | Postgres full-text (`websearch_to_tsquery` on a generated `tsvector`, GIN) OR an escaped `ILIKE` (trigram GIN), newest first. `channel` matches the channel id. Any archived window (see "Past windows"); keyset paging by `next_cursor`. |
+| `rail_activity_near` | `GET /v1/rail/activity?lat&lon&since_minutes=30&subdivision&railroad&start&end&limit=100&cursor` | See below. |
+| `rail_history` | `GET /v1/rail/history?start&end&since_minutes=720&lat&lon&subdivision&railroad&limit=200&cursor` | One timeline (transcripts, EOT/HOT status changes, detector readouts) with stops and starts, verdicts and receiver history. See "Past windows". |
+| `eot_unit_timeline` | `GET /v1/rail/eot/{unit_id}/timeline?start&end&since_minutes=1440&detail=segments&limit=200&cursor` | One unit's packets collapsed into status segments, or the packets. |
 | `feeds_status` | `GET /v1/feeds/status` | See below. |
+
+### Past windows (docs/archive.md)
+
+`start`/`end` are ISO 8601; without an offset they are local `ARCHIVE_TIMEZONE`
+(America/Detroit), and a bare date is local midnight. `since_minutes` (when there is no
+`start`) reaches back `ARCHIVE_TEXT_RETENTION_DAYS` + 1 days (527040 min by default). An `end`
+in the future or within 60 s of now is now (the live answer, its live proof). An `end` before
+that is a past window: rail/activity answers `historical: true` with `window`, and its verdicts
+come from the archived liveness history (`api/history_proofs.py`): one receiver run that
+listened to the channel, with a start marker, and one ingest run, each from before the window
+start to its end; for voice, squelch counters in the run and the squelch samples recorded in
+the window. `receiver_state` then describes the window (online: listened in it; offline:
+reported before, not in it; not_installed: never by then). rail_history is limited to 31 days
+per call; the others to the archive.
+
+Paging: rail/activity lists hold at most `limit` items each. When one would hold more, every
+list is cut at one time and `next_cursor` continues, so pages never overlap or skip, while
+counts and verdicts describe the whole window. rail_history and the EOT timeline page oldest
+first, transcripts search newest first. With no new parameter and nothing truncated, answers
+are exactly as before.
 
 Incident mapping: `type` is the lower-cased incident type (`TRAFFIC_ACCIDENT` becomes
 `crash`, `RAIL_*` becomes `rail`); `priority`/`location_confidence` are lower-cased and

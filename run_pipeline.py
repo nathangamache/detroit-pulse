@@ -62,6 +62,10 @@ def main() -> None:
         threads.append(threading.Thread(target=run_resolver_loop, args=(stop, client, meter), name="resolver",
                                         daemon=True))
 
+    # Writes the database couldn't take (core/spool.py) are replayed by this thread.
+    from core.spool import run_replayer, spill_all
+    threads.append(threading.Thread(target=run_replayer, args=(stop,), name="spool-replayer", daemon=True))
+
     for t in threads:
         if not t.is_alive():
             t.start()
@@ -80,6 +84,7 @@ def main() -> None:
             log.warning("stage threads not alive", dead=dead)
     for t in threads:
         t.join(timeout=10)
+    spill_all()          # whatever is still queued in memory goes to the spool files
     time.sleep(0.1)
 
 

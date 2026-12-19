@@ -22,6 +22,33 @@ from db.models import ST_DONE, ST_ERROR, ST_EXTRACTING, ST_QUEUED, ST_TRANSCRIBE
 MAX_ATTEMPTS = 3
 
 
+_INSERT_CHUNK = text("""
+    INSERT INTO transcript_chunks
+        (chunk_id, feed_id, channel_id, "timestamp", captured_at, source, source_key,
+         audio_path, raw_transcript, freq_hz, duration_s, status,
+         transcribed_at)
+    VALUES (CAST(:cid AS uuid), :ch, :ch, CAST(:ts AS timestamptz), CAST(:ts AS timestamptz), :src, :key, :audio,
+            :tx, :freq, :dur, :st, CAST(:tat AS timestamptz))
+    ON CONFLICT DO NOTHING
+    RETURNING chunk_id""")
+
+
+def _apply_chunks(conn, items: list[dict]) -> list[str]:
+    """Spool apply (core/spool.py): insert transmissions; idempotent on source_key and chunk_id.
+    Returns the chunk_ids actually inserted."""
+    out = []
+    for it in items:
+        row = conn.execute(_INSERT_CHUNK, it).first()
+        if row:
+            out.append(str(row[0]))
+    return out
+
+
+def chunk_spool():
+    from core.spool import get_spool
+    return get_spool("chunks", _apply_chunks)
+
+
 def enqueue_transmission(*, source: str, source_key: str, channel_id: str,
                          captured_at: datetime, audio_path: str | None = None,
                          transcript: str | None = None, freq_hz: int | None = None,
@@ -29,26 +56,23 @@ def enqueue_transmission(*, source: str, source_key: str, channel_id: str,
     """Insert one transmission. Returns its chunk_id, or None if source_key was already seen.
 
     Audio rows start as `queued` (needs Whisper); text-only rows (fixtures) start as
-    `transcribed`.
+    `transcribed`. When the database can't take the insert right now it is queued in the
+    "chunks" spool (core/spool.py) and the new chunk_id is returned: the row appears when the
+    spool is replayed (a duplicate source_key is then skipped).
     """
     if captured_at.tzinfo is None:
         captured_at = captured_at.replace(tzinfo=timezone.utc)
-    cid = uuid.uuid4()
+    cid = str(uuid.uuid4())
     status = ST_TRANSCRIBED if transcript is not None and audio_path is None else ST_QUEUED
-    with get_engine().begin() as c:
-        row = c.execute(text("""
-            INSERT INTO transcript_chunks
-                (chunk_id, feed_id, channel_id, "timestamp", captured_at, source, source_key,
-                 audio_path, raw_transcript, freq_hz, duration_s, status,
-                 transcribed_at)
-            VALUES (:cid, :ch, :ch, :ts, :ts, :src, :key, :audio, :tx, :freq, :dur, :st, :tat)
-            ON CONFLICT (source_key) DO NOTHING
-            RETURNING chunk_id"""), {
-            "cid": cid, "ch": channel_id, "ts": captured_at, "src": source, "key": source_key,
-            "audio": audio_path, "tx": transcript, "freq": freq_hz, "dur": duration_s, "st": status,
-            "tat": datetime.now(timezone.utc) if status == ST_TRANSCRIBED else None,
-        }).first()
-    return str(row[0]) if row else None
+    item = {
+        "cid": cid, "ch": channel_id, "ts": captured_at.isoformat(), "src": source, "key": source_key,
+        "audio": audio_path, "tx": transcript, "freq": freq_hz, "dur": duration_s, "st": status,
+        "tat": datetime.now(timezone.utc).isoformat() if status == ST_TRANSCRIBED else None,
+    }
+    inserted = chunk_spool().submit([item])
+    if inserted is None:          # queued: the database is unavailable right now
+        return cid
+    return inserted[0] if inserted else None
 
 
 def claim(from_status: str, to_status: str, limit: int = 1,

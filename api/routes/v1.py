@@ -13,7 +13,7 @@ from importlib.metadata import PackageNotFoundError, version
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import text
 
-from api import rail_verdicts
+from api import history_proofs, rail_verdicts
 from core.config_files import (RAIL_KINDS, RAIL_VOICE_KINDS, Channel, load_areas, load_channels, load_subdivisions,
                                norm_line_name)
 from core.db import get_engine
@@ -23,6 +23,7 @@ from core.receivers import (RECEIVER_STATES, SQUELCH_COUNTER, ReceiverView, chan
                             channel_matches_hint, coverage_for, coverage_summary, heard_pairs, heard_via, on_railroad,
                             on_subdivision, own_places, pairs_problem, recorded_as, reported_freqs)
 from core.settings import get_settings
+from core.timeutil import WindowError, cursor_time, decode_cursor, encode_cursor, local_iso, resolve_window
 
 router = APIRouter(prefix="/v1", tags=["v1"])
 
@@ -57,6 +58,10 @@ def _iso(v) -> str | None:
     if v.tzinfo is None:
         v = v.replace(tzinfo=timezone.utc)
     return v.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _utc_ts(v: datetime) -> datetime:
+    return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v.astimezone(timezone.utc)
 
 
 def _parse_iso(v) -> datetime | None:
@@ -200,27 +205,56 @@ def _like_escape(q: str) -> str:
 
 @router.get("/transcripts/search")
 def search_transcripts(q: str = Query(...), since_minutes: int = Query(60), channel: str | None = None,
-                       limit: int = Query(25)):
+                       limit: int = Query(25), start: str | None = None, end: str | None = None,
+                       cursor: str | None = None):
+    """Newest first. `start`/`end` (ISO; local ARCHIVE_TIMEZONE without an offset) pick any archived
+    window; without them it is the last `since_minutes`. `next_cursor` (when there are more)
+    continues the same search."""
     q = q.strip()
     if not 1 <= len(q) <= 200:
         raise _bad("q must be 1-200 characters")
-    if not 1 <= since_minutes <= 1440:
-        raise _bad("since_minutes must be between 1 and 1440")
     if not 1 <= limit <= 100:
         raise _bad("limit must be between 1 and 100")
-    since = datetime.now(timezone.utc) - timedelta(minutes=since_minutes)
-    params = {"q": q, "like": f"%{_like_escape(q)}%", "since": since, "lim": limit, "ch": channel}
+    now = datetime.now(timezone.utc)
+    try:
+        win = resolve_window(start, end, since_minutes, now)
+        cur = decode_cursor(cursor) if cursor else None
+        after = (cursor_time(cur), str(cur.get("id") or "")) if cur else None
+    except WindowError as e:
+        raise _bad(str(e)) from None
+    if after is not None and not re.fullmatch(r"[0-9a-fA-F-]{36}", after[1]):
+        raise _bad("cursor is not one this API returned")
+    since = _parse_iso(cur.get("s")) if cur and cur.get("s") else win.since
+    params = {"q": q, "like": f"%{_like_escape(q)}%", "since": since, "lim": limit + 1, "ch": channel}
     chan_sql = "AND (channel_id = :ch OR feed_id = :ch)" if channel else ""
+    until_sql = ""
+    if win.until is not None:
+        until_sql = 'AND coalesce(captured_at, "timestamp") <= :until'
+        params["until"] = win.until
+    page_sql = ""
+    if after is not None:
+        page_sql = '''AND (coalesce(captured_at, "timestamp"), chunk_id) < (:at, CAST(:aid AS uuid))'''
+        params["at"], params["aid"] = after
     with get_engine().connect() as c:
         rows = c.execute(text(f"""
             SELECT chunk_id, channel_id, feed_id, captured_at, "timestamp", raw_transcript, asr_avg_logprob, incident_id
               FROM transcript_chunks
-             WHERE coalesce(captured_at, "timestamp") >= :since {chan_sql}
+             WHERE coalesce(captured_at, "timestamp") >= :since {until_sql} {chan_sql} {page_sql}
                AND raw_transcript IS NOT NULL
                AND (tsv @@ websearch_to_tsquery('english', :q) OR raw_transcript ILIKE :like)
-             ORDER BY coalesce(captured_at, "timestamp") DESC LIMIT :lim"""), params).mappings().all()
+             ORDER BY coalesce(captured_at, "timestamp") DESC, chunk_id DESC LIMIT :lim"""), params).mappings().all()
     chans = _channels()
-    return {"generated_at": now_iso(), "query": q, "results": [transcript_out(dict(r), chans) for r in rows]}
+    more = len(rows) > limit
+    rows = rows[:limit]
+    out = {"generated_at": now_iso(), "query": q, "results": [transcript_out(dict(r), chans) for r in rows]}
+    if win.absolute or cur:
+        out["window"] = {"start": _iso(since), "end": _iso(win.end(now)), "start_local": local_iso(since),
+                         "end_local": local_iso(win.end(now)), "timezone": get_settings().archive_timezone}
+    if more:
+        last = rows[-1]
+        out["next_cursor"] = encode_cursor({"t": _iso(last["captured_at"] or last["timestamp"]),
+                                            "id": str(last["chunk_id"]), "s": _iso(since)})
+    return out
 
 
 def _sub_names(subs: list) -> list[str]:
@@ -366,12 +400,61 @@ def _line_label(railroad: str | None, name: str) -> str:
 
 @router.get("/rail/activity")
 def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Query(..., ge=-180, le=180),
-                       since_minutes: int = Query(30), subdivision: str | None = None, railroad: str | None = None):
-    if not 1 <= since_minutes <= 720:
-        raise _bad("since_minutes must be between 1 and 720")
-    s = get_settings()
+                       since_minutes: int = Query(30), subdivision: str | None = None, railroad: str | None = None,
+                       start: str | None = None, end: str | None = None, limit: int = Query(100),
+                       cursor: str | None = None):
+    """The last `since_minutes` (as before), or any archived window: `start` and/or `end` (ISO;
+    without an offset, local ARCHIVE_TIMEZONE). An `end` before now is a past window: its verdicts
+    come from the archived history (api/history_proofs.py) and the answer says `historical: true`.
+    Each list holds at most `limit` items (default 100); when one would hold more, the page is cut
+    at a common time so all lists cover the same span, and `next_cursor` continues it (the counts
+    and verdicts are always for the whole window)."""
+    if not 1 <= limit <= 500:
+        raise _bad("limit must be between 1 and 500")
     now = datetime.now(timezone.utc)
-    since = now - timedelta(minutes=since_minutes)
+    try:
+        win = resolve_window(start, end, since_minutes, now)
+        cur = decode_cursor(cursor) if cursor else None
+        if cur:
+            cursor_time(cur)
+    except WindowError as e:
+        raise _bad(str(e)) from None
+    return rail_activity(lat, lon, win, now, subdivision=subdivision, railroad=railroad, limit=limit, cur=cur)
+
+
+def _page_sql(cur: dict | None, kind: str, ts: str, idcol: str, params: dict) -> str:
+    """Rows after the cursor (descending): older than its time, or at its time and not yet seen."""
+    if not cur:
+        return ""
+    params["pc_t"] = cursor_time(cur)
+    params[f"pc_seen_{kind}"] = [str(x) for x in (cur.get("seen") or {}).get(kind, [])]
+    return (f"AND ({ts} < :pc_t OR ({ts} = :pc_t AND NOT ({idcol}::text = ANY(CAST(:pc_seen_{kind} AS text[])))))")
+
+
+def _cut_page(lists: dict[str, list], limit: int, ts_of, id_of) -> tuple[dict[str, list], dict | None]:
+    """Each list (newest first, fetched with limit + 1 rows) to at most `limit`. When one had
+    more, every list is cut at the newest of those lists' oldest kept times, so the page covers
+    one span; the cursor (that time, and the ids kept at it) starts the next page."""
+    truncated = [k for k, v in lists.items() if len(v) > limit]
+    out = {k: v[:limit] for k, v in lists.items()}
+    if not truncated:
+        return out, None
+    t = max(ts_of(out[k][-1]) for k in truncated)
+    out = {k: [r for r in v if ts_of(r) >= t] for k, v in out.items()}
+    seen = {k: [id_of(r) for r in v if ts_of(r) == t] for k, v in out.items()}
+    return out, {"t": _iso(t), "seen": seen}
+
+
+def rail_activity(lat: float, lon: float, win, now: datetime, *, subdivision: str | None = None,
+                  railroad: str | None = None, limit: int = 100, cur: dict | None = None) -> dict:
+    s = get_settings()
+    # A cursor keeps the window it was made in (a "last N minutes" window doesn't slide between pages).
+    since = (_parse_iso(cur.get("s")) if cur else None) or win.since
+    until = win.until
+    hist = until is not None
+    upto = {"ts": "AND ts <= :until", "at": "AND at <= :until",
+            "chunk": 'AND coalesce(captured_at, "timestamp") <= :until',
+            "created": "AND created_at <= :until"} if hist else {"ts": "", "at": "", "chunk": "", "created": ""}
     rr = (railroad or "").strip().upper()
     all_subs = load_subdivisions()
     # A railroad hint keeps that railroad's lines; when it names none, none is left (never all).
@@ -413,76 +496,100 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
         # The heartbeat history first: every ingest beat read here was committed after the rows its
         # poll ingested, so the queries below (each sees all rows committed before it starts) hold
         # everything the newest beat says it has looked at.
-        runs = runs_since(c, components, since)
+        if hist:
+            hruns = history_proofs.runs_between(c, components, since, until)
+            heard_before = history_proofs.last_seen_before(c, components, since)
+            runs: dict = {}
+        else:
+            runs = runs_since(c, components, since)
         # each voice receiver's squelch openings in the window, per receiver channel, from the
         # samples recorded with that history (read right after it: a sample committed in between
         # is counted twice below, never missed)
         voice_receivers = sorted({ch.receiver_name for ch in real_voice_cands if ch.receiver_name})
-        squelch = c.execute(text("""
+        squelch = c.execute(text(f"""
             SELECT component, label, freq_mhz, sum(opens) AS opens, sum(dropped) AS dropped, sum(active) AS active
               FROM receiver_squelch
-             WHERE component = ANY(CAST(:cs AS text[])) AND at >= :since GROUP BY 1, 2, 3"""),
-                            {"cs": [receiver_component(n) for n in voice_receivers], "since": since}
+             WHERE component = ANY(CAST(:cs AS text[])) AND at >= :since {upto["at"]} GROUP BY 1, 2, 3"""),
+                            {"cs": [receiver_component(n) for n in voice_receivers], "since": since, "until": until}
                             ).mappings().all() if voice_receivers else []
         last_sdr = dict(c.execute(text("""
             SELECT channel_id, max(coalesce(captured_at, "timestamp")) FROM transcript_chunks
              WHERE channel_id = ANY(CAST(:ids AS text[])) AND source = 'sdr_files'
                AND coalesce(captured_at, "timestamp") >= now() - interval '7 days'
-             GROUP BY 1"""), {"ids": cand_ids}).all()) if cand_ids else {}
+             GROUP BY 1"""), {"ids": cand_ids}).all()) if cand_ids and not hist else {}
         eot_seen = dict(c.execute(text("""
             SELECT channel, max(ts) FROM rail_telemetry
              WHERE channel = ANY(CAST(:ids AS text[])) AND ts >= now() - interval '7 days' GROUP BY 1"""),
-                                  {"ids": [x.id for x in eot_cands]}).all()) if eot_cands else {}
-        tx = c.execute(text("""
+                                  {"ids": [x.id for x in eot_cands]}).all()) if eot_cands and not hist else {}
+        tx_params = {"ids": ids, "since": since, "until": until, "lim": limit + 1}
+        tx_page = _page_sql(cur, "transcripts", 'coalesce(captured_at, "timestamp")', "chunk_id", tx_params)
+        tx = c.execute(text(f"""
             SELECT chunk_id, channel_id, feed_id, captured_at, "timestamp", raw_transcript, asr_avg_logprob, incident_id,
                    rail->>'reason_label' AS reason, priority, extract_source
               FROM transcript_chunks
              WHERE channel_id = ANY(CAST(:ids AS text[])) AND coalesce(captured_at, "timestamp") >= :since
+                   {upto["chunk"]} {tx_page}
                AND raw_transcript IS NOT NULL AND raw_transcript <> ''
-             ORDER BY coalesce(captured_at, "timestamp") DESC LIMIT 100"""),
-                       {"ids": ids, "since": since}).mappings().all() if ids else []
+             ORDER BY coalesce(captured_at, "timestamp") DESC, chunk_id DESC LIMIT :lim"""),
+                       tx_params).mappings().all() if ids else []
         # Every recording in the window, by channel: with text (transcripts) or without (still
         # queued or transcribing, failed, no speech). Both are traffic, never quiet.
-        rec = c.execute(text("""
+        rec = c.execute(text(f"""
             SELECT channel_id,
                    CASE WHEN coalesce(raw_transcript, '') <> '' THEN 'text'
                         WHEN status = 'error' THEN 'error' WHEN status = 'done' THEN 'no_speech'
                         ELSE 'pending' END AS kind, count(*) AS n
               FROM transcript_chunks
              WHERE channel_id = ANY(CAST(:ids AS text[])) AND coalesce(captured_at, "timestamp") >= :since
-             GROUP BY 1, 2"""), {"ids": ids, "since": since}).mappings().all() if ids else []
+                   {upto["chunk"]}
+             GROUP BY 1, 2"""), {"ids": ids, "since": since, "until": until}).mappings().all() if ids else []
         # Rail-band recordings no configured channel claims: traffic Pulse can't place.
-        unmapped = c.execute(text("""
+        unmapped = c.execute(text(f"""
             SELECT count(*) FROM transcript_chunks
              WHERE source = 'sdr_files' AND channel_id LIKE 'unmapped:%'
-               AND coalesce(captured_at, "timestamp") >= :since
-               AND (freq_hz IS NULL OR freq_hz BETWEEN 160100000 AND 161580000)"""), {"since": since}).scalar()
+               AND coalesce(captured_at, "timestamp") >= :since {upto["chunk"]}
+               AND (freq_hz IS NULL OR freq_hz BETWEEN 160100000 AND 161580000)"""),
+                             {"since": since, "until": until}).scalar()
         # Recordings ingested in the window but stamped before it: a transmission across the window
         # start, or file names in another time zone than SDR_FILENAME_TZ (new traffic would then
         # land hours outside every window). Either way not a quiet window.
-        skewed = c.execute(text("""
+        skewed = c.execute(text(f"""
             SELECT count(*) FROM transcript_chunks
              WHERE channel_id = ANY(CAST(:ids AS text[])) AND source = 'sdr_files' AND created_at >= :since
-               AND coalesce(captured_at, "timestamp") < :since"""), {"ids": ids, "since": since}).scalar() if ids else 0
-        det_where = """ts >= :since AND (channel_id = ANY(CAST(:ids AS text[]))
+                   {upto["created"]}
+               AND coalesce(captured_at, "timestamp") < :since"""),
+                           {"ids": ids, "since": since, "until": until}).scalar() if ids else 0
+        det_where = f"""ts >= :since {upto["ts"]} AND (channel_id = ANY(CAST(:ids AS text[]))
                        OR (channel_id IS NULL AND lower(subdivision) = ANY(CAST(:subs AS text[]))))"""
-        det_params = {"since": since, "ids": ids, "subs": _sub_names(subs)}
+        det_params = {"since": since, "until": until, "ids": ids, "subs": _sub_names(subs)}
+        det_list_params = {**det_params, "lim": limit + 1}
+        det_page = _page_sql(cur, "detector_readouts", "ts", "id", det_list_params)
         det = c.execute(text(f"""
-            SELECT ts, detector_name, railroad, subdivision, milepost, track, axle_count, speed_mph, temperature_f,
+            SELECT id, ts, detector_name, railroad, subdivision, milepost, track, axle_count, speed_mph, temperature_f,
                    result, alarms, raw_text
-              FROM rail_detector_events WHERE {det_where}
-             ORDER BY ts DESC LIMIT 100"""), det_params).mappings().all()
+              FROM rail_detector_events WHERE {det_where} {det_page}
+             ORDER BY ts DESC, id DESC LIMIT :lim"""), det_list_params).mappings().all()
         det_n = dict(c.execute(text(f"SELECT channel_id, count(*) FROM rail_detector_events WHERE {det_where} "
                                     "GROUP BY 1"), det_params).all())
-        eot = c.execute(text("""
-            SELECT ts, source, unit_id, brake_pipe_psig, motion, marker_light, batt_cond, arm_status, emergency, status
+        eot_params = {"since": since, "until": until, "ids": eot_ids, "lim": limit + 1}
+        eot_page = _page_sql(cur, "eot_hot", "ts", "id", eot_params)
+        eot = c.execute(text(f"""
+            SELECT id, ts, source, unit_id, brake_pipe_psig, motion, marker_light, batt_cond, arm_status, emergency, status
               FROM rail_telemetry
-             WHERE ts >= :since AND source IN ('EOT', 'HOT') AND channel = ANY(CAST(:ids AS text[]))
-             ORDER BY ts DESC LIMIT 100"""), {"since": since, "ids": eot_ids}).mappings().all() if eot_ids else []
+             WHERE ts >= :since {upto["ts"]} AND source IN ('EOT', 'HOT') AND channel = ANY(CAST(:ids AS text[]))
+                   {eot_page}
+             ORDER BY ts DESC, id DESC LIMIT :lim"""), eot_params).mappings().all() if eot_ids else []
         # every packet (DPU too) by channel, and packets no configured eot channel claims
-        eot_n = dict(c.execute(text("""
-            SELECT coalesce(channel, ''), count(*) FROM rail_telemetry WHERE ts >= :since GROUP BY 1"""),
-                               {"since": since}).all())
+        eot_n = dict(c.execute(text(f"""
+            SELECT coalesce(channel, ''), count(*) FROM rail_telemetry WHERE ts >= :since {upto["ts"]} GROUP BY 1"""),
+                               {"since": since, "until": until}).all())
+
+    # One page: each list at most `limit`; cut at a common time when one had more.
+    pages, next_page = _cut_page(
+        {"transcripts": list(tx), "detector_readouts": list(det), "eot_hot": list(eot)}, limit,
+        ts_of=lambda r: _utc_ts(r.get("captured_at") or r.get("timestamp") if "chunk_id" in r else r["ts"]),
+        id_of=lambda r: str(r["chunk_id"] if "chunk_id" in r else r["id"]))
+    tx, det, eot = pages["transcripts"], pages["detector_readouts"], pages["eot_hot"]
 
     transcripts, weights = [], {}
     for r in tx:
@@ -528,8 +635,23 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
     # Coverage means a receiver has reported for one of these channels (heartbeat or output), not
     # just that the channel is configured: otherwise "no transcripts" can't be told from "quiet".
     rv = ReceiverView(s, now)
-    rstate = {cid: rv.status(chans[cid], last_sdr.get(cid)) for cid in cand_ids}
-    rstate.update({ch.id: rv.status(ch, eot_seen.get(ch.id)) for ch in eot_cands})
+    if hist:
+        # a past window: each channel's state during it, from the archived history
+        voice_ids_cover = {c.id for c in voice.values() if c.enabled and not c.is_example}
+        eot_ids_cover = {c.id for c in eot_chans if not c.is_example}
+        hproofs: dict[str, rail_verdicts.ChannelProof] = {}
+        for ch in {c.id: c for c in real_voice_cands + real_eot_cands}.values():
+            comp = receiver_component(ch.receiver_name) if ch.receiver_name else None
+            covering_ids = eot_ids_cover if ch.kind == "eot" else voice_ids_cover
+            p = history_proofs.channel_proof(ch, ch.id in covering_ids, hruns.get(comp, []) if comp else [],
+                                             since, until, chans, heard_before.get(comp) if comp else None)
+            history_proofs.set_via_uncovered(p, hruns.get(comp, []) if comp else [], covering_ids, chans)
+            hproofs[ch.id] = p
+        rstate = {cid: {"state": hproofs[cid].receiver_state if cid in hproofs else "not_installed"}
+                  for cid in set(cand_ids) | {ch.id for ch in eot_cands}}
+    else:
+        rstate = {cid: rv.status(chans[cid], last_sdr.get(cid)) for cid in cand_ids}
+        rstate.update({ch.id: rv.status(ch, eot_seen.get(ch.id)) for ch in eot_cands})
     coverage_channels = [{"channel": c.label, "frequency_mhz": c.freq_mhz, "railroad": c.railroad,
                           "subdivision": c.subdivision, "kind": _contract_kind(c),
                           "use": _contract_use(c), "receiver_state": rstate[c.id]["state"]}
@@ -596,8 +718,21 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
         return bool(own_places(ch, areas)) or any(on_subdivision(ch, sd) and (sd.center or sd.bbox)
                                                   for sd in all_subs)
 
-    sdr_ingest, sdr_detail = ingest_proof("sdr_files")
-    eot_ingest, _ = ingest_proof("traintap")
+    if hist:
+        sdr_ingest, sdr_runs = history_proofs.ingest_proof("sdr_files", hruns.get(ingest_component("sdr_files"), []),
+                                                           since, until)
+        eot_ingest, _ = history_proofs.ingest_proof("traintap", hruns.get(ingest_component("traintap"), []),
+                                                    since, until)
+        # recordings of disabled channels the ingest stage counted in its beats in the window
+        dropped_hist: dict[str, dict] = {}
+        for r in sdr_runs:
+            for k, v in (r.detail.get("dropped") or {}).items():
+                if (v.get("last") or "") > (dropped_hist.get(k, {}).get("last") or ""):
+                    dropped_hist[k] = v
+        sdr_detail = {"dropped": dropped_hist}      # nothing is "being written now" in a past window
+    else:
+        sdr_ingest, sdr_detail = ingest_proof("sdr_files")
+        eot_ingest, _ = ingest_proof("traintap")
     by_ch: dict[str, dict[str, int]] = {}
     for r in rec:
         by_ch.setdefault(r["channel_id"], {})[r["kind"]] = int(r["n"])
@@ -629,7 +764,7 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
     # records a channel Pulse doesn't ingest (renamed or retired without re-rendering rail.local.conf).
     for cid, d in sorted((sdr_detail.get("dropped") or {}).items()):
         last = _parse_iso(d.get("last"))
-        if last is not None and last >= since:
+        if last is not None and last >= since and (until is None or last <= until):
             voice_unattributed.append(f"recordings of the disabled channel {cid} in the window (the newest at "
                                       f"{_iso(last)}) were not ingested: a receiver still records it (re-render "
                                       "rail.local.conf)")
@@ -646,7 +781,7 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
     # what it counted since the ingest stage's last sample of it.
     opened: dict[str, list[int]] = {}
     end_rows: list[tuple[str, float, int, int, int]] = []
-    for name in voice_receivers:
+    for name in (voice_receivers if not hist else []):
         rcur = current(runs.get(receiver_component(name), []), now, receiver_max_gap_s(name, True, s))
         rhb = rv.heartbeat(name)
         if rcur is not None and rhb is not None and rhb.is_stats and \
@@ -671,8 +806,9 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
         elif a > 0 and not o and not d:
             voice_unattributed.append(f"the receiver's squelch was open on {cid} in the window (a transmission that "
                                       f"began before it) but no recording reached Pulse {off_hint}")
-    voice_proofs = [channel_proof(c, real_voice_ids) for c in real_voice_cands]
-    v_voice = rail_verdicts.build("rail_voice", voice_proofs, voice_counts, sdr_ingest, since, now,
+    window_end = until or now
+    voice_proofs = [hproofs[c.id] if hist else channel_proof(c, real_voice_ids) for c in real_voice_cands]
+    v_voice = rail_verdicts.build("rail_voice", voice_proofs, voice_counts, sdr_ingest, since, window_end,
                                   voice_unattributed, no_place=[c for c in real_voice_cands if not has_place(c)])
     # the channels `coverage.note` may call quiet: listened to for the whole window, ingest too
     sdr_ok = not sdr_ingest.blind and sdr_ingest.up_since is not None and sdr_ingest.up_since <= since
@@ -684,15 +820,19 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
     stray = sum(int(n) for ch_id, n in eot_n.items() if ch_id not in eot_known)
     eot_unattributed = ([f"{stray} EOT/HOT packet(s) in the window not attributed to a configured eot channel"]
                         if stray else [])
-    v_eot = rail_verdicts.build("eot", [channel_proof(c, real_eot_ids) for c in real_eot_cands],
+    v_eot = rail_verdicts.build("eot", [hproofs[c.id] if hist else channel_proof(c, real_eot_ids)
+                                        for c in real_eot_cands],
                                 {"eot_packets": sum(int(eot_n.get(cid, 0)) for cid in real_eot_ids)},
-                                eot_ingest, since, now, eot_unattributed,
+                                eot_ingest, since, window_end, eot_unattributed,
                                 no_place=[c for c in real_eot_cands if not has_place(c)])
 
     ends = [sdr_ingest.checked_at] + [p.heard_until for p in voice_proofs if p.ch.id in proven]
-    note_until = _iso(min(e for e in ends + [now] if e is not None)) if proven else None
-    notes = _voice_notes(real_voice, rstate, heard=bool(transcripts), unread=unread, proven=proven,
-                         until=note_until)
+    note_until = _iso(min(e for e in ends + [window_end] if e is not None)) if proven else None
+    if hist:
+        notes = _history_notes(real_voice, v_voice, unread)
+    else:
+        notes = _voice_notes(real_voice, rstate, heard=bool(transcripts), unread=unread, proven=proven,
+                             until=note_until)
     real_hinted = [c for c in hinted if c.enabled and not c.is_example]
     if real_hinted and not any(c.id in voice for c in real_hinted):
         sd = next((sd for sd in rr_subs if sd.matches(subdivision, exact=True)), None)
@@ -702,7 +842,14 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
                      "that line's monitored area): nothing from that line is reported here, and no transcripts "
                      "here means no coverage, not a quiet line.")
     estates = {rstate[c.id]["state"] for c in real_eot}
-    if real_eot and "online" not in estates:
+    if hist and real_eot:
+        if v_eot["state"] == "not_covered" or "online" not in estates:
+            notes.append("No EOT/HOT receiver was listening during this window: an empty eot_hot list means no "
+                         "coverage.")
+        elif v_eot["state"] == "unknown":
+            notes.append("Pulse can't vouch for the whole window for EOT/HOT (see `verdicts.eot.reasons`): an empty "
+                         "eot_hot list means no proof, not a quiet line.")
+    elif real_eot and "online" not in estates:
         notes.append("The EOT/HOT receiver is offline: an empty eot_hot list means no coverage." if "offline" in estates
                      else "No EOT/HOT receiver has reported yet: an empty eot_hot list means no coverage.")
     elif real_eot and v_eot["state"] == "unknown":
@@ -730,7 +877,33 @@ def rail_activity_near(lat: float = Query(..., ge=-90, le=90), lon: float = Quer
         out["subdivision"] = sub_name
     if rr_name:
         out["railroad"] = rr_name
+    if hist:
+        out["historical"] = True
+    if win.absolute or cur:
+        out["window"] = {"start": _iso(since), "end": _iso(window_end), "start_local": local_iso(since),
+                         "end_local": local_iso(window_end), "timezone": s.archive_timezone}
+    if next_page:
+        out["next_cursor"] = encode_cursor({**next_page, "s": _iso(since)})
     return out
+
+
+def _history_notes(real_voice: list[Channel], v_voice: dict, unread: dict[str, int]) -> list[str]:
+    """`coverage.note` for a past window: what the archived history proves for rail voice."""
+    if not real_voice:
+        return ["No monitored rail voice channel covers this location."]
+    state = v_voice["state"]
+    notes = []
+    if state == "quiet":
+        notes.append("Every rail voice channel that covers this point was listened to for the whole window "
+                     "(archived heartbeat history) and nothing was heard: the line was quiet.")
+    elif state == "not_covered":
+        notes.append("No rail voice receiver was listening to this line during the window: no transcripts here "
+                     "means no coverage, not a quiet line.")
+    elif state == "unknown":
+        notes.append("Pulse's archived history can't vouch for the whole window (see `verdicts.rail_voice.reasons`): "
+                     "no transcripts here means no proof, not a quiet line.")
+    un = _unread_note(unread)
+    return notes + ([un] if un else [])
 
 
 @router.get("/feeds/status")

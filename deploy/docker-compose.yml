@@ -8,6 +8,8 @@
 #                     heartbeat and the receivers' (pulse_receivers, read-only) in Postgres `liveness`,
 #                     which /v1/rail/activity needs before it calls a window quiet
 #   pulse-extract     extraction (Claude batch, or rules-only without a key) + resolver + local geocoder
+#   pulse-archive     long-term archive (docs/archive.md): nightly prune at ARCHIVE_PRUNE_AT (America/Detroit;
+#                     text 365 days, audio 14 days) and the disk guard (below 15 % free: oldest audio first)
 #   profiles:
 #     frontend        pulse-frontend: one-shot copy of the built UI into the pulse_frontend volume
 #     debug           pulse-debug: 127.0.0.1-only ports 7710/5436/6381 (TCP forwarder)
@@ -76,6 +78,14 @@ x-pulse-env: &pulse-env
   FIXTURE_DIR: /fixtures
   LOG_JSON: "true"
   HOME: /tmp
+  # Long-term archive (docs/archive.md). The API allows windows back to the text retention.
+  ARCHIVE_TIMEZONE: "${ARCHIVE_TIMEZONE:-America/Detroit}"
+  ARCHIVE_TEXT_RETENTION_DAYS: "${ARCHIVE_TEXT_RETENTION_DAYS:-365}"
+  ARCHIVE_AUDIO_RETENTION_DAYS: "${ARCHIVE_AUDIO_RETENTION_DAYS:-14}"
+  ARCHIVE_PRUNE_AT: "${ARCHIVE_PRUNE_AT:-03:17}"
+  DISK_GUARD_MIN_FREE_PCT: "${DISK_GUARD_MIN_FREE_PCT:-15}"
+  # writes Postgres can't take right now wait here (core/spool.py); only pulse-transcribe mounts it
+  SPOOL_DIR: /data/spool
 
 services:
   pulse-postgis:
@@ -196,6 +206,7 @@ services:
       - pulse_traintap:/data/traintap:ro
       - pulse_receivers:/data/receivers:ro   # receiver heartbeats, recorded with the ingest heartbeat
       - pulse_models:/models
+      - pulse_spool:/data/spool              # queued writes and traintap's CSV offset (core/spool.py)
       - "${PULSE_CONFIG_DIR:-../config}:/app/config:ro"
     tmpfs: ["/tmp:size=256m,mode=1777"]
     healthcheck: { disable: true }
@@ -234,6 +245,31 @@ services:
     cpus: 2.0
     # pulse_egress: Anthropic API, Census/Photon geocoder fallbacks
     networks: [pulse_internal, pulse_egress]
+
+  # Long-term archive (docs/archive.md): the nightly prune and the disk guard. It runs as
+  # rail-airband's uid because rtl_airband creates the recordings' day folders 755: only that uid can
+  # delete a recording. Postgres only (pulse_internal), no other network.
+  pulse-archive:
+    <<: [*hardening, *dns]
+    image: detroit-pulse:0.2.0
+    container_name: pulse-archive
+    user: "10020:10030"
+    command: [nice, -n, "19", python, -m, archive, run]
+    depends_on:
+      pulse-api: { condition: service_healthy }      # migrations done
+    env_file:
+      - "${PULSE_SECRETS_DIR:-./secrets}/postgres.env"
+    environment:
+      <<: *pulse-env
+    volumes:
+      - pulse_sdr:/data/sdr                  # the recordings (same path as pulse-transcribe's audio_path)
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    healthcheck: { disable: true }
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 64
+    cpus: 0.5
+    networks: [pulse_internal]
 
   # ── optional ──────────────────────────────────────────────────────────────
   pulse-frontend:
@@ -357,6 +393,9 @@ volumes:
     name: pulse_traintap
   pulse_models:
     name: pulse_models
+  # core/spool.py: <kind>.jsonl (writes waiting for Postgres) and traintap.offset.json
+  pulse_spool:
+    name: pulse_spool
   # receiver heartbeats: rail-airband.prom (rtl_airband stats) and traintap-eot.heartbeat, and their
   # start markers rail-airband.started and traintap-eot.started
   pulse_receivers:

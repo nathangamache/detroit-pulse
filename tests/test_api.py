@@ -176,7 +176,10 @@ def test_rail_activity(seeded):
     assert hinted["transcripts"] == [] and hinted["detector_readouts"] == []
     assert ("Pulse monitors the CSX Test Sub line, but no receiver for it covers this point"
             in hinted["coverage"]["note"])
-    _err(seeded.get("/v1/rail/activity", params={"lat": 42.26, "lon": -83.71, "since_minutes": 5000}), 400, "bad_request")
+    # the lookback reaches the whole archive (text retention + 1 day), not just 12 hours
+    assert seeded.get("/v1/rail/activity", params={"lat": 42.26, "lon": -83.71, "since_minutes": 5000}).status_code == 200
+    _err(seeded.get("/v1/rail/activity", params={"lat": 42.26, "lon": -83.71, "since_minutes": 366 * 1440 + 1}),
+         400, "bad_request")
 
 
 def test_feeds_status(seeded):
